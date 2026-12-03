@@ -330,10 +330,25 @@ class DataLoader(QObject):
             file_hash  = hashlib.md5(file_path.encode()).hexdigest()[:8]
             mpai_path  = os.path.join(temp_cache_dir, f"{file_name}_{file_hash}.mpai")
 
+            settings_marker_path = mpai_path + '.settings'
             self.settings['_temp_mpai_path'] = mpai_path
+            self.settings['_temp_settings_path'] = settings_marker_path
             self.settings['_is_temp_file']   = True
 
-            # Use valid cache when source file hasn't changed
+            from src.data.ni_to_mpai_converter import NiToMpaiConverter
+            # Import settings (time column, ...) and the converter version
+            # select the cached MPAI: a cache made with other settings or by
+            # older code (which stored zeros for TDMS files) is not reused
+            cache_relevant = {
+                k: v for k, v in self.settings.items()
+                if not k.startswith('_') and k not in ('file_path', 'time_column_original')
+            }
+            cache_relevant['_ni_converter_version'] = NiToMpaiConverter.CONVERTER_VERSION
+            settings_key = hashlib.md5(
+                json.dumps(cache_relevant, sort_keys=True, default=str).encode()
+            ).hexdigest()
+
+            # Use valid cache when source file and settings haven't changed
             if os.path.exists(mpai_path):
                 mpai_mtime = (
                     max(os.path.getmtime(os.path.join(mpai_path, f))
@@ -342,7 +357,16 @@ class DataLoader(QObject):
                     if os.path.isdir(mpai_path) else
                     os.path.getmtime(mpai_path)
                 )
-                if mpai_mtime > os.path.getmtime(file_path) and is_mpai_complete(mpai_path):
+                marker = {}
+                if os.path.exists(settings_marker_path):
+                    try:
+                        with open(settings_marker_path, 'r', encoding='utf-8') as f:
+                            marker = json.load(f)
+                    except Exception:
+                        marker = {}
+                if (mpai_mtime > os.path.getmtime(file_path) and is_mpai_complete(mpai_path)
+                        and isinstance(marker, dict) and marker.get('key') == settings_key):
+                    self._datetime_converted = bool(marker.get('datetime', False))
                     logger.info("NI önbellek kullanılıyor: %s", mpai_path)
                     self.progress.emit("Önbellekten yükleniyor...", 10)
                     return self._load_mpai(mpai_path)
@@ -357,14 +381,22 @@ class DataLoader(QObject):
             def _progress_cb(msg: str, pct: int):
                 self.progress.emit(msg, pct)
 
-            from src.data.ni_to_mpai_converter import NiToMpaiConverter
             self.converter = NiToMpaiConverter(file_path, mpai_path, settings=self.settings)
             self.converter.progress.connect(_progress_cb)
+            errors = []
+            self.converter.error.connect(errors.append)
             success = self.converter.convert()
+            self._datetime_converted = self.converter.time_is_datetime
             self.converter = None
 
             if not success:
-                raise ValueError("NI format dönüşümü başarısız oldu")
+                raise ValueError(errors[0] if errors else "NI format dönüşümü başarısız oldu")
+
+            try:
+                with open(settings_marker_path, 'w', encoding='utf-8') as f:
+                    json.dump({'key': settings_key, 'datetime': self._datetime_converted}, f)
+            except Exception as e:
+                logger.warning(f"Failed to save NI settings marker: {e}")
 
             self.progress.emit("Dönüşüm tamam, dosya açılıyor...", 98)
             return self._load_mpai(mpai_path)

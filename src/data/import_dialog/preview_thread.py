@@ -207,19 +207,7 @@ class DataPreviewThread(QThread):
 
     def _read_ni_preview_tdm(self):
         """Load first 100 rows from a TDM/TDX file pair."""
-        from src.data.tdm_reader import TdmReader
-        reader = TdmReader(self.file_path)
-        names  = reader.get_channel_names()
-        n_rows = min(reader.get_row_count(), 100)
-        data   = {}
-        for name in names:
-            try:
-                arr = reader.read_channel(name, start=0, count=n_rows)
-                data[name] = arr.tolist()
-            except Exception as exc:
-                logger.warning(f"TDM preview channel '{name}' failed: {exc}")
-                data[name] = [None] * n_rows
-        return pl.DataFrame(data)
+        return self._read_ni_preview()
 
     def _read_ni_preview_tdms(self):
         """Load first 100 rows from a TDMS file."""
@@ -229,15 +217,13 @@ class DataPreviewThread(QThread):
                 "TDMS önizleme için nptdms gereklidir.\n"
                 "Kurulum: pip install nptdms"
             )
-        reader = TdmsReader(self.file_path)
-        names  = reader.get_channel_names()
-        n_rows = min(reader.get_row_count(), 100)
-        data   = {}
-        for name in names:
-            try:
-                arr = reader.read_channel(name, start=0, count=n_rows)
-                data[name] = arr.tolist()
-            except Exception as exc:
-                logger.warning(f"TDMS preview channel '{name}' failed: {exc}")
-                data[name] = [None] * n_rows
-        return pl.DataFrame(data)
+        return self._read_ni_preview()
+
+    def _read_ni_preview(self):
+        """First rows with the time column the converter will use, first."""
+        from src.data.ni_to_mpai_converter import open_ni_reader, ni_preview_frame
+        reader = open_ni_reader(self.file_path)
+        try:
+            return ni_preview_frame(reader, 100)
+        finally:
+            reader.close()

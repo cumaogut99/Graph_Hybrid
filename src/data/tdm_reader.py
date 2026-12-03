@@ -6,14 +6,27 @@ No external dependencies required.
 
 TDM format:
   .tdm  — XML header: channel groups, channel metadata, block references
-  .tdx  — Binary payload: raw float/int arrays, packed back-to-back
+          (may itself be a ZIP archive holding the XML)
+  .tdx  — Binary payload: raw arrays at the offsets the header gives
+
+Files written by DIAdem and LabVIEW use the NI USI layout, where every link
+is an XPointer such as ``#xpointer(id("usi5") id("usi6"))``::
+
+    tdm_channelgroup --channels--> tdm_channel --local_columns--> localcolumn
+    localcolumn --values--> <type>_sequence --<values external="incN"/>-->
+    <block byteOffset=.. length=(values) valueType=..> in <file url="x.tdx">
+
+Files without tdm_channel elements are read by the older fallback parser
+(_parse_legacy).
 """
 
 import os
+import re
 import logging
+import zipfile
 import numpy as np
 import xml.etree.ElementTree as ET
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +42,13 @@ _DTYPE_MAP: Dict[str, type] = {
     'eUInt16Usi':  np.uint16,
     'eUInt8Usi':   np.uint8,
 }
+
+# eTimeUsi: LabVIEW timestamp, 2**-64 fractions of a second (uint64) and
+# whole seconds since 1904-01-01 UTC (int64)
+_TIME_USI = 'eTimeUsi'
+_LABVIEW_TO_UNIX_SECONDS = -2082844800
+
+_XPOINTER_ID = re.compile(r'id\(\s*["\']([^"\']+)["\']\s*\)')
 
 
 def _local(tag: str) -> str:
@@ -54,6 +74,44 @@ def _child_el(el: ET.Element, local_name: str) -> Optional[ET.Element]:
         if _local(child.tag) == local_name:
             return child
     return None
+
+
+def _xpointer_ids(text: str) -> List[str]:
+    """Ids referenced by XPointer text: '#xpointer(id("usi5") id("usi6"))'."""
+    return _XPOINTER_ID.findall(text or '')
+
+
+def _numbers(text: str) -> List[float]:
+    try:
+        return [float(v) for v in (text or '').split()]
+    except ValueError:
+        return []
+
+
+def _instance_attribute(el: ET.Element, name: str) -> Optional[str]:
+    """Value of <instance_attributes><*_attribute name="..."> under *el*."""
+    attrs = _child_el(el, 'instance_attributes')
+    if attrs is None:
+        return None
+    for attr in attrs:
+        if attr.get('name') == name:
+            return (attr.text or '').strip()
+    return None
+
+
+def _open_tdm_xml(path: str) -> ET.Element:
+    """Parse the TDM header; DIAdem can also save it ZIP-compressed."""
+    try:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as zf:
+                names = [n for n in zf.namelist() if not n.endswith('/')]
+                if not names:
+                    raise ValueError(f"Empty TDM archive: {path}")
+                with zf.open(names[0]) as fh:
+                    return ET.parse(fh).getroot()
+        return ET.parse(path).getroot()
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid TDM XML: {exc}") from exc
 
 
 class TdmReader:
@@ -89,13 +147,154 @@ class TdmReader:
 
     # ------------------------------------------------------------------
     def _parse(self):
-        try:
-            tree = ET.parse(self.tdm_path)
-        except ET.ParseError as exc:
-            raise ValueError(f"Invalid TDM XML: {exc}") from exc
+        root = _open_tdm_xml(self.tdm_path)
+        if _find_all_by_local(root, 'tdm_channel'):
+            self._parse_usi(root)
+        else:
+            self._parse_legacy(root)
 
-        root = tree.getroot()
+    # ------------------------------------------------------------------
+    def _parse_usi(self, root: ET.Element):
+        """NI USI layout (DIAdem, LabVIEW)."""
+        file_el = next(iter(_find_all_by_local(root, 'file')), None)
+        if file_el is None:
+            raise ValueError("TDM header has no <file> element (no TDX payload)")
+        order = '>' if file_el.get('byteOrder', 'littleEndian') == 'bigEndian' else '<'
+        if self.tdx_path is None:
+            url = file_el.get('url', '')
+            candidate = os.path.join(os.path.dirname(self.tdm_path), url) if url else ''
+            self.tdx_path = candidate if url and os.path.exists(candidate) else \
+                os.path.splitext(self.tdm_path)[0] + '.tdx'
+        if not os.path.exists(self.tdx_path):
+            raise FileNotFoundError(f"TDX binary file not found: {self.tdx_path}")
 
+        # block id -> (byte offset, number of values, value type)
+        blocks: Dict[str, Tuple[int, int, str]] = {}
+        for blk in list(_find_all_by_local(file_el, 'block')) + list(_find_all_by_local(file_el, 'block_bdf')):
+            bid = blk.get('id', '').strip()
+            if bid:
+                blocks[bid] = (int(blk.get('byteOffset', '0') or 0),
+                               int(blk.get('length', '0') or 0),
+                               blk.get('valueType', 'eFloat64Usi'))
+
+        by_id = {el.get('id'): el for el in root.iter() if el.get('id')}
+
+        def ref(el: ET.Element, child: str) -> Optional[ET.Element]:
+            ids = _xpointer_ids(_child_text(el, child))
+            return by_id.get(ids[0]) if ids else None
+
+        names_seen: Dict[str, int] = {}
+        group_els = _find_all_by_local(root, 'tdm_channelgroup')
+        for g_index, group in enumerate(group_els):
+            gname = _child_text(group, 'name') or f"Group {g_index + 1}"
+            channel_ids = _xpointer_ids(_child_text(group, 'channels'))
+            channels = [by_id[i] for i in channel_ids if i in by_id]
+            for c_index, ch in enumerate(channels):
+                info = self._usi_channel(ch, ref, blocks, order)
+                if info is None:
+                    continue
+                cname = _child_text(ch, 'name') or f"Channel {c_index + 1}"
+                if len(group_els) > 1:
+                    cname = f"{gname}/{cname}"
+                # Names must be unique (DIAdem allows duplicates)
+                count = names_seen.get(cname, 0)
+                names_seen[cname] = count + 1
+                if count:
+                    cname = f"{cname} ({count + 1})"
+                info['group'] = gname
+                self._channels[cname] = info
+                self._groups.setdefault(gname, []).append(cname)
+
+        logger.info("[TDM] %d channels from %d groups — TDX: %s",
+                    len(self._channels), len(self._groups), os.path.basename(self.tdx_path))
+
+    def _usi_channel(self, ch: ET.Element, ref, blocks, order: str) -> Optional[dict]:
+        """Read descriptor of one tdm_channel, or None for channels that cannot be plotted."""
+        name = _child_text(ch, 'name')
+        lc = ref(ch, 'local_columns')
+        if lc is None:
+            return None
+        seq = ref(lc, 'values')
+        submatrix = ref(lc, 'submatrix')
+        rows = int(_child_text(submatrix, 'number_of_rows', '0') or 0) if submatrix is not None else 0
+        rep = _child_text(lc, 'sequence_representation', 'explicit') or 'explicit'
+        if seq is None or 'string' in _local(seq.tag):
+            logger.info("[TDM] Skipping channel '%s': no numeric values", name)
+            return None
+
+        info = {'unit': _child_text(ch, 'unit_string'), 'count': rows, 'is_time': False}
+        increment = _instance_attribute(ch, 'wf_increment')
+        if increment:
+            try:
+                start = float(_instance_attribute(ch, 'wf_start_offset') or 0.0)
+                info['wf'] = (start, float(increment))
+            except ValueError:
+                pass
+
+        values_el = _child_el(seq, 'values')
+        external = values_el.get('external') if values_el is not None else None
+        if external:
+            if external not in blocks:
+                logger.warning("[TDM] Skipping channel '%s': block %s not found", name, external)
+                return None
+            byte_offset, length, vtype = blocks[external]
+            if vtype == _TIME_USI:
+                dtype = np.dtype([('frac', order + 'u8'), ('sec', order + 'i8')])
+                info['is_time'] = True
+            elif vtype in _DTYPE_MAP:
+                dtype = np.dtype(_DTYPE_MAP[vtype]).newbyteorder(order)
+            else:
+                logger.info("[TDM] Skipping channel '%s': value type %s", name, vtype)
+                return None
+            info.update(byte_offset=byte_offset, dtype=dtype)
+            stored = length
+        else:
+            stored_values = _numbers(values_el.text if values_el is not None else '')
+            info['inline'] = np.asarray(stored_values, dtype=np.float64)
+            stored = len(stored_values)
+
+        if rep == 'implicit_linear':
+            # Two stored values: start and increment
+            first_two = self._stored_values(info, 0, 2)
+            if len(first_two) < 2:
+                return None
+            info['kind'] = 'linear'
+            info['linear'] = (float(first_two[0]), float(first_two[1]))
+            info.pop('dtype', None)
+            info['is_time'] = False
+        elif rep in ('raw_linear', 'raw_linear_calibrated'):
+            params = _numbers(_child_text(lc, 'generation_parameters'))
+            if len(params) < 2:
+                return None
+            info['kind'] = 'scaled'
+            info['scale'] = (params[0], params[1])
+            info['count'] = rows or stored
+        elif rep in ('explicit', 'raw_polynomial', ''):
+            info['kind'] = 'explicit'
+            info['count'] = min(rows, stored) if rows else stored
+        else:
+            logger.info("[TDM] Skipping channel '%s': sequence representation %s", name, rep)
+            return None
+
+        flags_el = _child_el(lc, 'flags')
+        if flags_el is not None and flags_el.get('external') in blocks:
+            f_offset, _, f_type = blocks[flags_el.get('external')]
+            info['flags'] = (f_offset, np.dtype(_DTYPE_MAP.get(f_type, np.uint8)).newbyteorder(order))
+        return info
+
+    def _stored_values(self, info: dict, start: int, count: int) -> np.ndarray:
+        """Values as stored (raw) for a USI channel."""
+        if 'inline' in info:
+            return info['inline'][start:start + count]
+        dtype = info['dtype']
+        with open(self.tdx_path, 'rb') as fh:
+            fh.seek(info['byte_offset'] + start * dtype.itemsize)
+            raw = fh.read(count * dtype.itemsize)
+        return np.frombuffer(raw[:len(raw) - len(raw) % dtype.itemsize], dtype=dtype)
+
+    # ------------------------------------------------------------------
+    # Fallback for files without the USI layout (kept unchanged)
+    def _parse_legacy(self, root: ET.Element):
         # ----------------------------------------------------------------
         # Resolve TDX path from <include><file url="..."/></include>
         # Works regardless of namespace
@@ -337,8 +536,19 @@ class TdmReader:
     def get_group_names(self) -> List[str]:
         return list(self._groups.keys())
 
+    def get_channel_group(self, name: str) -> str:
+        return self._channels.get(name, {}).get('group', '')
+
     def get_channel_unit(self, name: str) -> str:
         return self._channels.get(name, {}).get('unit', '')
+
+    def get_waveform_timing(self, name: str) -> Optional[Tuple[float, float]]:
+        """(start offset, increment) in seconds of a waveform channel, else None."""
+        return self._channels.get(name, {}).get('wf')
+
+    def is_absolute_time(self, name: str) -> bool:
+        """True for timestamp channels (read as seconds since 1970-01-01 UTC)."""
+        return bool(self._channels.get(name, {}).get('is_time'))
 
     def get_row_count(self, channel_name: Optional[str] = None) -> int:
         if channel_name:
@@ -352,28 +562,52 @@ class TdmReader:
         start: int = 0,
         count: Optional[int] = None,
     ) -> np.ndarray:
-        """Read *count* samples from *start* index for channel *name*."""
+        """Read *count* samples from *start* index for channel *name* (float64)."""
         if name not in self._channels:
             raise KeyError(
                 f"Channel '{name}' not found. "
                 f"Available: {list(self._channels.keys())}"
             )
 
-        info   = self._channels[name]
-        dtype  = info['dtype']
-        total  = info['count']
-        offset = info['offset']
-        border = info['byte_order']
-
-        if dtype == np.object_:
-            logger.warning("[TDM] String channel '%s' not supported.", name)
-            return np.array([], dtype=np.float64)
-
+        info  = self._channels[name]
+        total = info['count']
         if count is None:
             count = max(0, total - start)
         count = min(count, max(0, total - start))
         if count <= 0:
             return np.array([], dtype=np.float64)
+
+        kind = info.get('kind')
+        if kind is None:
+            return self._read_legacy(info, start, count)
+        if kind == 'linear':
+            first, step = info['linear']
+            return first + step * np.arange(start, start + count, dtype=np.float64)
+
+        raw = self._stored_values(info, start, count)
+        if info.get('is_time'):
+            values = (raw['sec'].astype(np.float64) + _LABVIEW_TO_UNIX_SECONDS
+                      + raw['frac'].astype(np.float64) * 2.0 ** -64)
+        else:
+            values = raw.astype(np.float64)
+        if kind == 'scaled':
+            offset, slope = info['scale']
+            values = offset + slope * values
+
+        if 'flags' in info:
+            f_offset, f_dtype = info['flags']
+            with open(self.tdx_path, 'rb') as fh:
+                fh.seek(f_offset + start * f_dtype.itemsize)
+                flags = np.frombuffer(fh.read(len(values) * f_dtype.itemsize), dtype=f_dtype)
+            if len(flags) == len(values):
+                values = np.where(flags == 0, np.nan, values)
+        return values
+
+    def _read_legacy(self, info: dict, start: int, count: int) -> np.ndarray:
+        """Channels found by the fallback parser: byte offsets, typed values."""
+        dtype  = info['dtype']
+        offset = info['offset']
+        border = info['byte_order']
 
         itemsize    = np.dtype(dtype).itemsize
         byte_offset = offset + start * itemsize
@@ -396,3 +630,6 @@ class TdmReader:
             except Exception as exc:
                 logger.warning("[TDM] Skipping channel '%s': %s", name, exc)
         return result
+
+    def close(self):
+        """Nothing stays open between reads."""
