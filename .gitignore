@@ -63,3 +63,6 @@ vendor/
 .pytest_cache/
 test_output_mpai/
 test_reader_mpai/
+
+# Python 3.8 build environment (build_exe_py38.bat)
+.venv38/

@@ -31,6 +31,15 @@ klasördeki mixin'lerde durur. Mixin'ler düz sınıflardır (QObject'ten türem
 durumu ana sınıfın `__init__`'i kurar, `self` aynıdır. Yeni bir metot ilgili
 mixin'e eklenir; import yolları (`from src.data.signal_processor import SignalProcessor`) değişmez.
 
+## EXE derleme (Python 3.8)
+
+`build_exe_py38.bat` dosyasına çift tıklayın. Python 3.8'i bulur (`PYTHON38`
+ortam değişkeni, `py -3.8` ya da standart kurulum klasörleri), proje
+klasöründe `.venv38` sanal ortamını kurar, eski işlemciler için
+`tools/fetch_polars_compat.py`'yi çalıştırır ve `time_graph_app.spec` ile tek
+dosya `dist\TimeGraphApp.exe` üretir. pip, Python 3.8'i destekleyen son paket
+sürümlerini seçer (ör. polars 1.8.2, numpy 1.24, pyqtgraph 0.13.3).
+
 ## Testler
 
 ```
