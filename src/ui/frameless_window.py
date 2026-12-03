@@ -14,6 +14,7 @@ themselves.
 
 import ctypes
 import logging
+import math
 import sys
 
 from PyQt5.QtCore import Qt, QEvent, QPoint, QPointF, QRectF, QSize, QTimer
@@ -39,7 +40,11 @@ if IS_WINDOWS:
     _user32 = ctypes.windll.user32
     _dwmapi = ctypes.windll.dwmapi
 
+    WM_SIZE = 0x0005
+    SIZE_RESTORED, SIZE_MAXIMIZED = 0, 2
     WM_GETMINMAXINFO = 0x0024
+    WM_ENTERSIZEMOVE = 0x0231
+    WM_EXITSIZEMOVE = 0x0232
     WM_NCCALCSIZE = 0x0083
     WM_NCHITTEST = 0x0084
     WM_DPICHANGED = 0x02E0
@@ -52,6 +57,8 @@ if IS_WINDOWS:
     MONITOR_DEFAULTTONEAREST = 2
     # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
     SWP_FRAMECHANGED_ONLY = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+    # SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+    SWP_RESIZE_ONLY = 0x0002 | 0x0004 | 0x0010
     HTCAPTION = 2
     HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT = 10, 11, 12, 13, 14
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT = 15, 16, 17
@@ -80,6 +87,14 @@ if IS_WINDOWS:
     _user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                      ctypes.c_int, ctypes.c_int, ctypes.c_uint]
     _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.SendMessageW.restype = ctypes.c_ssize_t
+    _user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    # Windows 10 1607+; on older systems the scale comes from Qt
+    _GetDpiForWindow = getattr(_user32, 'GetDpiForWindow', None)
+    if _GetDpiForWindow is not None:
+        _GetDpiForWindow.restype = ctypes.c_uint
+        _GetDpiForWindow.argtypes = [wintypes.HWND]
     _user32.MonitorFromRect.restype = wintypes.HMONITOR
     _user32.MonitorFromRect.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD]
     _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
@@ -111,6 +126,8 @@ class FramelessWindowMixin:
     def _init_frameless(self):
         self._frameless = False
         self._native_frame_ready = False
+        self._in_size_move = False       # the user is dragging/resizing the window
+        self._size_check_pending = False
         if not IS_WINDOWS or QGuiApplication.platformName() != "windows":
             return
         self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint
@@ -146,7 +163,7 @@ class FramelessWindowMixin:
             # the real client area: shifted, smaller, with the top cut off
             # (OpenGL draws from the bottom-left). A WM_NCCALCSIZE right
             # after the screen change gives Qt the real margins again.
-            self.windowHandle().screenChanged.connect(self._refresh_native_frame)
+            self.windowHandle().screenChanged.connect(self._on_screen_changed)
         except Exception as e:
             # Still usable: a frameless window with the caption buttons
             logger.warning(f"Native frame setup failed: {e}")
@@ -156,9 +173,88 @@ class FramelessWindowMixin:
         if getattr(self, '_native_frame_ready', False):
             _user32.SetWindowPos(int(self.winId()), None, 0, 0, 0, 0, SWP_FRAMECHANGED_ONLY)
 
+    def _on_screen_changed(self, *_):
+        self._refresh_native_frame()
+        self._schedule_size_check()
+
+    # ------------------------------------------------------------------
+    # After a move to a monitor with another scaling, Qt drew the window
+    # larger than it is: OpenGL composes it from the bottom-left with a
+    # viewport of Qt's size x scale, so the top and the right were cut off
+    # until the window was resized. Once the window has settled on the new
+    # monitor, Qt's size is compared with the window's real client area and
+    # Qt is made to read it again if they differ.
+
+    def _schedule_size_check(self):
+        self._size_check_pending = True
+        if not self._in_size_move:
+            # Not dragged (e.g. Win+Shift+Arrow): check when Qt has settled
+            QTimer.singleShot(200, self._check_native_size)
+
+    def _on_size_move(self, active: bool):
+        self._in_size_move = active
+        if not active and self._size_check_pending:
+            QTimer.singleShot(0, self._check_native_size)
+
+    def _client_sizes(self, hwnd):
+        """(window client size, Qt size x scale) in device pixels."""
+        rect = wintypes.RECT()
+        _user32.GetClientRect(hwnd, ctypes.byref(rect))
+        handle = self.windowHandle()
+        dpr = handle.devicePixelRatio()
+        return ((rect.right - rect.left, rect.bottom - rect.top),
+                (round(handle.width() * dpr), round(handle.height() * dpr)))
+
+    def _sizes_match(self, native, qt) -> bool:
+        # Qt's size is whole logical pixels: with a 1.25 or 1.75 scale it can
+        # be off by up to one logical pixel without anything being wrong
+        tolerance = max(1, math.ceil(self.windowHandle().devicePixelRatio()))
+        return abs(native[0] - qt[0]) <= tolerance and abs(native[1] - qt[1]) <= tolerance
+
+    def _check_native_size(self):
+        if not (self._size_check_pending and getattr(self, '_native_frame_ready', False)):
+            return
+        self._size_check_pending = False
+        if self.isMinimized() or self.windowHandle() is None:
+            return
+        hwnd = int(self.winId())
+        native, qt = self._client_sizes(hwnd)
+        if self._sizes_match(native, qt):
+            logger.info(f"[FRAME] Size check after screen change: {native} OK")
+            return
+        screen = self.windowHandle().screen()
+        logger.error(f"[FRAME] After a screen change Qt draws {qt[0]}x{qt[1]} px in a "
+                     f"{native[0]}x{native[1]} px window (scale {self.windowHandle().devicePixelRatio()}, "
+                     f"screen '{screen.name() if screen else '?'}'); making Qt read the window size again")
+        # Qt reads the geometry from the window on WM_SIZE (no flicker)
+        _user32.SendMessageW(hwnd, WM_SIZE, SIZE_MAXIMIZED if self.isMaximized() else SIZE_RESTORED, 0)
+        native, qt = self._client_sizes(hwnd)
+        if not self._sizes_match(native, qt) and not (self.isMaximized() or self.isFullScreen()):
+            # A real resize: one pixel wider, then back
+            rect = wintypes.RECT()
+            _user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            width, height = rect.right - rect.left, rect.bottom - rect.top
+            _user32.SetWindowPos(hwnd, None, 0, 0, width + 1, height, SWP_RESIZE_ONLY)
+            _user32.SetWindowPos(hwnd, None, 0, 0, width, height, SWP_RESIZE_ONLY)
+            native, qt = self._client_sizes(hwnd)
+        if not self._sizes_match(native, qt):
+            logger.error(f"[FRAME] Size still differs: Qt {qt}, window {native}")
+
     def _dpr(self) -> float:
         handle = self.windowHandle()
         return handle.devicePixelRatio() if handle is not None else self.devicePixelRatioF()
+
+    def _native_dpr(self, hwnd) -> float:
+        """
+        Scale of the monitor Windows has put the window on. Qt's ratio still
+        belongs to the old monitor while a window moves to one with another
+        scaling (Qt changes screen after resizing it).
+        """
+        if _GetDpiForWindow is not None:
+            dpi = _GetDpiForWindow(hwnd)
+            if dpi:
+                return dpi / 96.0
+        return self._dpr()
 
     def nativeEvent(self, event_type, message):
         if getattr(self, '_native_frame_ready', False) and bytes(event_type) == b"windows_generic_MSG":
@@ -183,11 +279,16 @@ class FramelessWindowMixin:
                 # (also when the scaling of the same screen changes, with no
                 # screenChanged); refresh them once Qt has handled the message
                 QTimer.singleShot(0, self._refresh_native_frame)
+                self._schedule_size_check()
+            if msg.message == WM_ENTERSIZEMOVE:
+                self._on_size_move(True)
+            elif msg.message == WM_EXITSIZEMOVE:
+                self._on_size_move(False)
             if msg.message == WM_GETMINMAXINFO:
                 # Qt would add the (removed) caption and borders to the
                 # minimum size; the window is exactly its client area
                 info = _MINMAXINFO.from_address(msg.lParam)
-                dpr = self._dpr()
+                dpr = self._native_dpr(msg.hWnd)
                 minimum, maximum = self.minimumSize(), self.maximumSize()
                 info.ptMinTrackSize.x = round(minimum.width() * dpr)
                 info.ptMinTrackSize.y = round(minimum.height() * dpr)
